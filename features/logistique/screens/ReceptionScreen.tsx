@@ -17,7 +17,11 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '@/shared/contexts/ThemeContext';
 import { EcartSelector } from '../components/EcartSelector';
 import { useTransfertDetail } from '../hooks/useTransfertDetail';
-import { saisirReception, validerReception } from '../services/logistique-api.service';
+import {
+  CODES_RECEPTION_A_RELIRE,
+  saisirReception,
+  validerReception,
+} from '../services/logistique-api.service';
 import type { TransfertLigne, TypeEcart } from '../types/logistique.types';
 
 interface LigneState {
@@ -80,16 +84,21 @@ export default function ReceptionScreen() {
       ecart_type: lignesState[l.id]?.ecart_type ?? 'conforme',
       ecart_motif: lignesState[l.id]?.ecart_motif || undefined,
     }));
-    const result = await saisirReception(id ?? '', lignes);
+    // Destination affichée : refus serveur si le transfert a été redirigé entre-temps (ADR 0077).
+    const result = await saisirReception(id ?? '', lignes, transfert.site_destination.id);
     setSaving(false);
     if (result.ok) {
       setSaved(true);
     } else {
       Alert.alert('Erreur', result.error);
+      // Transfert redirigé entre-temps : la destination affichée est relue.
+      if (result.code && CODES_RECEPTION_A_RELIRE.includes(result.code)) load();
     }
-  }, [transfert, lignesState, allFilled, id]);
+  }, [transfert, lignesState, allFilled, id, load]);
 
   const handleValider = useCallback(() => {
+    if (!transfert) return;
+    const destinationAttendueId = transfert.site_destination.id;
     Alert.alert(
       'Valider la réception',
       'Confirmer la réception ? Le stock du site de destination sera mis à jour.',
@@ -99,18 +108,24 @@ export default function ReceptionScreen() {
           text: 'Valider',
           onPress: async () => {
             setValidating(true);
-            const result = await validerReception(id ?? '');
+            const result = await validerReception(id ?? '', destinationAttendueId);
             setValidating(false);
             if (result.ok) {
               router.back();
             } else {
               Alert.alert('Erreur', result.error);
+              // Transfert redirigé entre-temps : la saisie a été effacée par le serveur, la
+              // réception est à saisir de nouveau sur le transfert tel qu'il est maintenant.
+              if (result.code && CODES_RECEPTION_A_RELIRE.includes(result.code)) {
+                setSaved(false);
+                load();
+              }
             }
           },
         },
       ]
     );
-  }, [id]);
+  }, [id, transfert, load]);
 
   const styles = useMemo(() => makeStyles(colors), [colors]);
 

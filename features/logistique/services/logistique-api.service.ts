@@ -20,6 +20,17 @@ async function headers(): Promise<Record<string, string>> {
   };
 }
 
+/**
+ * Refus d'une réception : `code` = `transfert_destination_changee` si le transfert a été redirigé
+ * (ADR 0077), `acces_refuse` si l'utilisateur n'est plus réceptionnaire (403).
+ */
+export const CODES_RECEPTION_A_RELIRE = ['transfert_destination_changee', 'acces_refuse'];
+
+function receptionError(res: Response, json: Record<string, unknown>, fallback: string) {
+  const code = typeof json.code === 'string' ? json.code : res.status === 403 ? 'acces_refuse' : undefined;
+  return { ok: false as const, error: parseError(json, fallback), code };
+}
+
 function parseError(json: Record<string, unknown>, fallback: string): string {
   if (json.errors && typeof json.errors === 'object') {
     return Object.values(json.errors as Record<string, string[]>)
@@ -62,32 +73,44 @@ export async function fetchTransfert(id: string): Promise<ApiResult<Transfert>> 
   }
 }
 
+/**
+ * `destinationAttendueId` : destination affichée à l'ouverture de la réception. Le serveur refuse
+ * si le transfert a été redirigé entre-temps (ADR 0077) ; le champ y devient obligatoire.
+ */
 export async function saisirReception(
   id: string,
-  lignes: { id: string; quantite_recue: number; ecart_type: string; ecart_motif?: string }[]
+  lignes: { id: string; quantite_recue: number; ecart_type: string; ecart_motif?: string }[],
+  destinationAttendueId: string
 ): Promise<ApiResult<Transfert>> {
   try {
     const res = await fetch(`${API_URL}/api/v1/backoffice/logistique/transferts/${id}/reception`, {
       method: 'PUT',
       headers: await headers(),
-      body: JSON.stringify({ lignes }),
+      body: JSON.stringify({ lignes, destination_attendue_id: destinationAttendueId }),
     });
     const json = await res.json();
-    if (!res.ok) return { ok: false, error: parseError(json, 'Erreur saisie réception') };
+    if (!res.ok) return receptionError(res, json, 'Erreur saisie réception');
     return { ok: true, data: json.data ?? json };
   } catch {
     return { ok: false, error: 'Erreur réseau' };
   }
 }
 
-export async function validerReception(id: string): Promise<ApiResult<Transfert>> {
+export async function validerReception(
+  id: string,
+  destinationAttendueId: string
+): Promise<ApiResult<Transfert>> {
   try {
     const res = await fetch(
       `${API_URL}/api/v1/backoffice/logistique/transferts/${id}/valider-reception`,
-      { method: 'POST', headers: await headers() }
+      {
+        method: 'POST',
+        headers: await headers(),
+        body: JSON.stringify({ destination_attendue_id: destinationAttendueId }),
+      }
     );
     const json = await res.json();
-    if (!res.ok) return { ok: false, error: parseError(json, 'Erreur validation réception') };
+    if (!res.ok) return receptionError(res, json, 'Erreur validation réception');
     return { ok: true, data: json.data ?? json };
   } catch {
     return { ok: false, error: 'Erreur réseau' };
