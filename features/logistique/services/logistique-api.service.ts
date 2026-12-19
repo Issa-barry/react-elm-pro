@@ -1,5 +1,6 @@
 import { secureStorage } from '@/features/auth/services/secure-storage.service';
 import type { ApiResult } from '@/features/auth/types/auth.types';
+import type { EcartEnvoye } from '../lib/ecarts';
 import type {
   Commission,
   CreateTransfertInput,
@@ -25,6 +26,17 @@ async function headers(): Promise<Record<string, string>> {
  * (ADR 0077), `acces_refuse` si l'utilisateur n'est plus réceptionnaire (403).
  */
 export const CODES_RECEPTION_A_RELIRE = ['transfert_destination_changee', 'acces_refuse'];
+
+/** Refus du serveur quand l'application est trop ancienne pour son contrôle des écarts (ADR 0081). */
+export const CODE_APPLICATION_A_METTRE_A_JOUR = 'application_a_mettre_a_jour';
+
+/** Écarts d'une ligne envoyés avec la validation de la réception (ADR 0081, ECLOG-012). */
+export interface LigneValidationReception {
+  id: string;
+  ecarts: EcartEnvoye[];
+  quantite_excedent?: number;
+  commentaire_excedent?: string | null;
+}
 
 function receptionError(res: Response, json: Record<string, unknown>, fallback: string) {
   const code = typeof json.code === 'string' ? json.code : res.status === 403 ? 'acces_refuse' : undefined;
@@ -74,12 +86,13 @@ export async function fetchTransfert(id: string): Promise<ApiResult<Transfert>> 
 }
 
 /**
+ * Enregistre les quantités reçues, sans motif : les motifs partent avec la validation (ADR 0081).
  * `destinationAttendueId` : destination affichée à l'ouverture de la réception. Le serveur refuse
  * si le transfert a été redirigé entre-temps (ADR 0077) ; le champ y devient obligatoire.
  */
 export async function saisirReception(
   id: string,
-  lignes: { id: string; quantite_recue: number; ecart_type: string; ecart_motif?: string }[],
+  lignes: { id: string; quantite_recue: number }[],
   destinationAttendueId: string
 ): Promise<ApiResult<Transfert>> {
   try {
@@ -96,9 +109,11 @@ export async function saisirReception(
   }
 }
 
+/** Valide la réception avec les motifs de chaque écart et l'excédent déclaré (ADR 0081, lot 6). */
 export async function validerReception(
   id: string,
-  destinationAttendueId: string
+  destinationAttendueId: string,
+  lignes?: LigneValidationReception[]
 ): Promise<ApiResult<Transfert>> {
   try {
     const res = await fetch(
@@ -106,7 +121,10 @@ export async function validerReception(
       {
         method: 'POST',
         headers: await headers(),
-        body: JSON.stringify({ destination_attendue_id: destinationAttendueId }),
+        body: JSON.stringify({
+          destination_attendue_id: destinationAttendueId,
+          ...(lignes ? { lignes } : {}),
+        }),
       }
     );
     const json = await res.json();

@@ -1,5 +1,5 @@
 import { Stack, router, useLocalSearchParams } from 'expo-router';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -15,19 +15,33 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useTheme } from '@/shared/contexts/ThemeContext';
-import { EcartSelector } from '../components/EcartSelector';
+import { RepartitionEcart } from '../components/RepartitionEcart';
 import { useTransfertDetail } from '../hooks/useTransfertDetail';
+import {
+  ecartDe,
+  ecartsEnvoyes,
+  erreursLigne,
+  excedentEnvoye,
+  libelleSens,
+  optionsPour,
+  partVide,
+  sensDe,
+  type ExcedentSaisi,
+  type PartSaisie,
+} from '../lib/ecarts';
 import {
   CODES_RECEPTION_A_RELIRE,
   saisirReception,
   validerReception,
 } from '../services/logistique-api.service';
-import type { TransfertLigne, TypeEcart } from '../types/logistique.types';
+import type { TransfertLigne } from '../types/logistique.types';
+
+const ETAPE = 'reception_transfert';
 
 interface LigneState {
   quantite_recue: string;
-  ecart_type: TypeEcart | null;
-  ecart_motif: string;
+  parts: PartSaisie[];
+  excedent: ExcedentSaisi | null;
 }
 
 function formatNum(val: number | null | undefined): string {
@@ -35,15 +49,23 @@ function formatNum(val: number | null | undefined): string {
   return new Intl.NumberFormat('fr-FR').format(val);
 }
 
+function article(ligne: TransfertLigne): string {
+  return ligne.produit_nom ?? 'Produit';
+}
+
+/**
+ * Réception d'un transfert (ADR 0081, lot 6) : la quantité reçue en bon état, puis les motifs de
+ * l'écart proposés par le serveur et, à part, la marchandise en trop (excédent). Les quantités sont
+ * enregistrées puis la réception est validée avec ses motifs, en une seule action.
+ */
 export default function ReceptionScreen() {
   const insets = useSafeAreaInsets();
   const { colors } = useTheme();
   const { id } = useLocalSearchParams<{ id: string }>();
   const { transfert, loading, error, load } = useTransfertDetail(id ?? '');
   const [lignesState, setLignesState] = useState<Record<string, LigneState>>({});
-  const [saving, setSaving] = useState(false);
-  const [validating, setValidating] = useState(false);
-  const [saved, setSaved] = useState(false);
+  const [envoi, setEnvoi] = useState(false);
+  const enCours = useRef(false);
 
   useEffect(() => { load(); }, [load]);
 
@@ -51,99 +73,95 @@ export default function ReceptionScreen() {
     if (transfert) {
       const init: Record<string, LigneState> = {};
       transfert.lignes.forEach(l => {
-        init[l.id] = {
-          quantite_recue: l.quantite_recue != null ? String(l.quantite_recue) : '',
-          ecart_type: l.ecart_type ?? null,
-          ecart_motif: l.ecart_motif ?? '',
-        };
+        init[l.id] = { quantite_recue: '', parts: [partVide()], excedent: null };
       });
       setLignesState(init);
     }
   }, [transfert]);
 
-  const updateLigne = useCallback((id: string, field: keyof LigneState, value: unknown) => {
-    setLignesState(prev => ({ ...prev, [id]: { ...prev[id], [field]: value } }));
+  const reference = useCallback((l: TransfertLigne) => l.ecarts?.reception.reference ?? null, []);
+
+  const modifierQuantite = useCallback((ligne: TransfertLigne, valeur: string) => {
+    setLignesState(prev => {
+      const actuel = prev[ligne.id];
+      const avant = ecartDe(actuel.quantite_recue, reference(ligne));
+      const apres = ecartDe(valeur, reference(ligne));
+      // Le sens change : les motifs proposés aussi, la saisie des motifs repart d'une seule part.
+      const memeSens = avant !== null && apres !== null && sensDe(avant) === sensDe(apres);
+      return { ...prev, [ligne.id]: { ...actuel, quantite_recue: valeur, parts: memeSens ? actuel.parts : [partVide()] } };
+    });
+  }, [reference]);
+
+  const modifier = useCallback((idLigne: string, champ: 'parts' | 'excedent', valeur: unknown) => {
+    setLignesState(prev => ({ ...prev, [idLigne]: { ...prev[idLigne], [champ]: valeur } }));
   }, []);
 
-  const allFilled = useMemo(() => {
+  const toutesSaisies = useMemo(() => {
     if (!transfert || transfert.lignes.length === 0) return false;
-    return transfert.lignes.every(l => {
-      const s = lignesState[l.id];
-      if (!s) return false;
-      const qty = s.quantite_recue.trim();
-      return qty !== '' && /^\d+$/.test(qty) && s.ecart_type !== null;
-    });
+    return transfert.lignes.every(l => /^\d+$/.test(lignesState[l.id]?.quantite_recue.trim() ?? ''));
   }, [transfert, lignesState]);
 
-  const handleSaisir = useCallback(async () => {
-    if (!transfert || !allFilled) return;
-    setSaving(true);
-    const lignes = transfert.lignes.map((l: TransfertLigne) => ({
-      id: l.id,
-      quantite_recue: Number(lignesState[l.id]?.quantite_recue ?? '0'),
-      ecart_type: lignesState[l.id]?.ecart_type ?? 'conforme',
-      ecart_motif: lignesState[l.id]?.ecart_motif || undefined,
-    }));
+  const envoyer = useCallback(async () => {
+    if (!transfert || enCours.current) return;
+    enCours.current = true;
+    setEnvoi(true);
+    const destinationAttendueId = transfert.site_destination.id;
+
+    const quantites = transfert.lignes.map(l => ({ id: l.id, quantite_recue: Number(lignesState[l.id].quantite_recue) }));
+    const lignes = transfert.lignes.map(l => {
+      const etat = lignesState[l.id];
+      return {
+        id: l.id,
+        ecarts: ecartsEnvoyes(ecartDe(etat.quantite_recue, reference(l)), etat.parts),
+        ...excedentEnvoye(etat.excedent),
+      };
+    });
+
     // Destination affichée : refus serveur si le transfert a été redirigé entre-temps (ADR 0077).
-    const result = await saisirReception(id ?? '', lignes, transfert.site_destination.id);
-    setSaving(false);
+    const saisie = await saisirReception(id ?? '', quantites, destinationAttendueId);
+    const result = saisie.ok ? await validerReception(id ?? '', destinationAttendueId, lignes) : saisie;
+
+    enCours.current = false;
+    setEnvoi(false);
     if (result.ok) {
-      setSaved(true);
-    } else {
-      Alert.alert('Erreur', result.error);
-      // Transfert redirigé entre-temps : la destination affichée est relue.
-      if (result.code && CODES_RECEPTION_A_RELIRE.includes(result.code)) load();
+      router.back();
+      return;
     }
-  }, [transfert, lignesState, allFilled, id, load]);
+    Alert.alert('Réception non validée', result.error);
+    // Transfert redirigé entre-temps : la réception est à saisir sur le transfert tel qu'il est.
+    if (result.code && CODES_RECEPTION_A_RELIRE.includes(result.code)) load();
+  }, [transfert, lignesState, id, load, reference]);
 
   const handleValider = useCallback(() => {
-    if (!transfert) return;
-    const destinationAttendueId = transfert.site_destination.id;
+    if (!transfert || enCours.current) return;
+    const erreurs = transfert.lignes.flatMap(l => {
+      const etat = lignesState[l.id];
+      return erreursLigne(article(l), {
+        saisie: etat.quantite_recue,
+        reference: reference(l),
+        plafond: l.ecarts?.reception.plafond,
+        parts: etat.parts,
+        options: optionsPour(transfert.motifs_ecart, ETAPE, ecartDe(etat.quantite_recue, reference(l))),
+        excedent: etat.excedent,
+      });
+    });
+    if (erreurs.length > 0) {
+      Alert.alert('Réception incomplète', erreurs.join('\n'));
+      return;
+    }
     Alert.alert(
       'Valider la réception',
       'Confirmer la réception ? Le stock du site de destination sera mis à jour.',
       [
         { text: 'Annuler', style: 'cancel' },
-        {
-          text: 'Valider',
-          onPress: async () => {
-            setValidating(true);
-            const result = await validerReception(id ?? '', destinationAttendueId);
-            setValidating(false);
-            if (result.ok) {
-              router.back();
-            } else {
-              Alert.alert('Erreur', result.error);
-              // Transfert redirigé entre-temps : la saisie a été effacée par le serveur, la
-              // réception est à saisir de nouveau sur le transfert tel qu'il est maintenant.
-              if (result.code && CODES_RECEPTION_A_RELIRE.includes(result.code)) {
-                setSaved(false);
-                load();
-              }
-            }
-          },
-        },
+        { text: 'Valider', onPress: () => { envoyer(); } },
       ]
     );
-  }, [id, transfert, load]);
+  }, [transfert, lignesState, envoyer, reference]);
 
   const styles = useMemo(() => makeStyles(colors), [colors]);
 
-  if (loading) {
-    return (
-      <View style={[styles.root, { paddingTop: insets.top }]}>
-        <Stack.Screen options={{ headerShown: false }} />
-        <View style={[styles.header, { borderBottomColor: colors.border }]}>
-          <TouchableOpacity onPress={() => router.back()} style={styles.backBtn}>
-            <Text style={[styles.backLabel, { color: colors.primary }]}>‹ Retour</Text>
-          </TouchableOpacity>
-        </View>
-        <View style={styles.center}><ActivityIndicator color={colors.primary} size="large" /></View>
-      </View>
-    );
-  }
-
-  if (error || !transfert) {
+  if (loading || error || !transfert) {
     return (
       <View style={[styles.root, { paddingTop: insets.top }]}>
         <Stack.Screen options={{ headerShown: false }} />
@@ -153,7 +171,9 @@ export default function ReceptionScreen() {
           </TouchableOpacity>
         </View>
         <View style={styles.center}>
-          <Text style={{ color: colors.danger }}>{error ?? 'Erreur.'}</Text>
+          {loading
+            ? <ActivityIndicator color={colors.primary} size="large" />
+            : <Text style={{ color: colors.danger }}>{error ?? 'Erreur.'}</Text>}
         </View>
       </View>
     );
@@ -181,52 +201,111 @@ export default function ReceptionScreen() {
         <Text style={[styles.subtitle, { color: colors.textMuted }]}>
           {transfert.reference} · {transfert.site_source.nom} → {transfert.site_destination.nom}
         </Text>
+        <Text style={[styles.consigne, { color: colors.textMuted }]}>
+          Saisissez la quantité reçue en bon état (la marchandise cassée n&apos;est pas comptée), puis le motif
+          de tout écart. La marchandise en trop dans le véhicule se déclare à part, comme excédent.
+        </Text>
 
         {transfert.lignes.map((ligne: TransfertLigne) => {
           const ls = lignesState[ligne.id];
           if (!ls) return null;
+          const ecart = ecartDe(ls.quantite_recue, reference(ligne));
+          const options = optionsPour(transfert.motifs_ecart, ETAPE, ecart);
+          const retournee = ligne.quantite_retournee ?? 0;
           return (
             <View key={ligne.id} style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-              <Text style={[styles.produitNom, { color: colors.text }]} numberOfLines={2}>
-                {ligne.produit_nom ?? 'Produit'}
-              </Text>
+              <Text style={[styles.produitNom, { color: colors.text }]} numberOfLines={2}>{article(ligne)}</Text>
               <Text style={[styles.reference, { color: colors.textMuted }]}>
-                Chargé : {formatNum(ligne.quantite_chargee ?? ligne.quantite_demandee)}
+                Chargé : {formatNum(ligne.quantite_chargee)}
+                {retournee > 0 ? ` · Retourné : ${formatNum(retournee)}` : ''}
+                {` · Attendu : ${formatNum(reference(ligne))}`}
               </Text>
 
               <Text style={[styles.fieldLabel, { color: colors.textMuted }]}>Quantité reçue</Text>
               <View style={[styles.inputWrap, { borderColor: colors.border, backgroundColor: colors.background }]}>
                 <TextInput
+                  accessibilityLabel={`Quantité reçue : ${article(ligne)}`}
                   style={[styles.input, { color: colors.text }]}
                   value={ls.quantite_recue}
-                  onChangeText={v => updateLigne(ligne.id, 'quantite_recue', v.replace(/[^0-9]/g, ''))}
+                  onChangeText={v => modifierQuantite(ligne, v.replace(/[^0-9]/g, ''))}
                   keyboardType="numeric"
                   placeholder="0"
                   placeholderTextColor={colors.textMuted}
                   maxLength={6}
+                  editable={!envoi}
                 />
               </View>
 
-              <Text style={[styles.fieldLabel, { color: colors.textMuted }]}>Type d'écart</Text>
-              <EcartSelector
-                value={ls.ecart_type}
-                onChange={v => updateLigne(ligne.id, 'ecart_type', v)}
-              />
+              {ecart !== null && (
+                <Text
+                  testID={`sens-${ligne.id}`}
+                  style={[styles.sens, { color: ecart === 0 ? colors.success : colors.warning }]}
+                >
+                  {ecart === 0 ? 'Conforme' : `Écart ${ecart > 0 ? '+' : ''}${ecart} · ${libelleSens(sensDe(ecart))}`}
+                </Text>
+              )}
 
-              {ls.ecart_type && ls.ecart_type !== 'conforme' && (
-                <>
-                  <Text style={[styles.fieldLabel, { color: colors.textMuted }]}>Motif (optionnel)</Text>
-                  <TextInput
-                    style={[styles.motifInput, { borderColor: colors.border, color: colors.text, backgroundColor: colors.background }]}
-                    value={ls.ecart_motif}
-                    onChangeText={v => updateLigne(ligne.id, 'ecart_motif', v)}
-                    placeholder="Expliquer l'écart..."
-                    placeholderTextColor={colors.textMuted}
-                    multiline
-                    numberOfLines={2}
-                    maxLength={500}
+              {ecart !== null && ecart !== 0 && (
+                options.length > 0 ? (
+                  <RepartitionEcart
+                    article={article(ligne)}
+                    ecart={ecart}
+                    options={options}
+                    parts={ls.parts}
+                    onChange={parts => modifier(ligne.id, 'parts', parts)}
+                    disabled={envoi}
                   />
-                </>
+                ) : (
+                  <Text style={{ color: colors.danger, fontSize: 12 }}>
+                    Motifs indisponibles : rouvrez le transfert.
+                  </Text>
+                )
+              )}
+
+              {ls.excedent ? (
+                <View style={[styles.excedent, { borderColor: colors.border }]} testID="excedent">
+                  <View style={styles.ligneExcedent}>
+                    <Text style={[styles.fieldLabel, { color: colors.textMuted }]}>Excédent</Text>
+                    <TextInput
+                      accessibilityLabel={`Excédent : ${article(ligne)}`}
+                      style={[styles.quantiteExcedent, { borderColor: colors.border, color: colors.text, backgroundColor: colors.background }]}
+                      value={ls.excedent.quantite}
+                      onChangeText={v => modifier(ligne.id, 'excedent', { ...ls.excedent, quantite: v.replace(/[^0-9]/g, '') })}
+                      keyboardType="numeric"
+                      maxLength={6}
+                      editable={!envoi}
+                    />
+                    <TouchableOpacity
+                      accessibilityRole="button"
+                      accessibilityLabel={`Retirer l'excédent : ${article(ligne)}`}
+                      onPress={() => !envoi && modifier(ligne.id, 'excedent', null)}
+                      style={styles.retirer}
+                    >
+                      <Text style={{ color: colors.danger, fontWeight: '600' }}>Retirer</Text>
+                    </TouchableOpacity>
+                  </View>
+                  <TextInput
+                    accessibilityLabel={`Commentaire de l'excédent : ${article(ligne)}`}
+                    style={[styles.commentaire, { borderColor: colors.border, color: colors.text, backgroundColor: colors.background }]}
+                    value={ls.excedent.commentaire}
+                    onChangeText={v => modifier(ligne.id, 'excedent', { ...ls.excedent, commentaire: v })}
+                    placeholder="Commentaire (facultatif)"
+                    placeholderTextColor={colors.textMuted}
+                    maxLength={500}
+                    editable={!envoi}
+                  />
+                  <Text style={[styles.aide, { color: colors.textMuted }]}>
+                    Marchandise en trop dans le véhicule : elle reste hors stock jusqu&apos;à sa décision sur le
+                    back-office (« Écarts à régulariser »).
+                  </Text>
+                </View>
+              ) : (
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  onPress={() => !envoi && modifier(ligne.id, 'excedent', { quantite: '', commentaire: '' })}
+                >
+                  <Text style={[styles.lien, { color: colors.primary }]}>+ Déclarer un excédent</Text>
+                </TouchableOpacity>
               )}
             </View>
           );
@@ -234,29 +313,22 @@ export default function ReceptionScreen() {
       </ScrollView>
 
       <View style={[styles.footer, { borderTopColor: colors.border, paddingBottom: insets.bottom + 12 }]}>
-        {!saved ? (
-          <TouchableOpacity
-            style={[styles.btn, { backgroundColor: colors.primary, opacity: !allFilled || saving ? 0.5 : 1 }]}
-            onPress={handleSaisir}
-            disabled={!allFilled || saving}
-            activeOpacity={0.8}
-          >
-            <Text style={styles.btnText}>
-              {saving ? 'Enregistrement…' : 'Enregistrer la réception'}
-            </Text>
-          </TouchableOpacity>
-        ) : (
-          <TouchableOpacity
-            style={[styles.btn, { backgroundColor: colors.success, opacity: validating ? 0.5 : 1 }]}
-            onPress={handleValider}
-            disabled={validating}
-            activeOpacity={0.8}
-          >
-            <Text style={styles.btnText}>
-              {validating ? 'En cours…' : 'Valider la réception'}
-            </Text>
-          </TouchableOpacity>
-        )}
+        <TouchableOpacity
+          accessibilityRole="button"
+          style={[styles.btn, { backgroundColor: colors.success, opacity: !toutesSaisies || envoi ? 0.5 : 1 }]}
+          onPress={handleValider}
+          disabled={!toutesSaisies || envoi}
+          activeOpacity={0.8}
+        >
+          {envoi ? (
+            <View style={styles.btnContenu}>
+              <ActivityIndicator color="#fff" size="small" />
+              <Text style={styles.btnText}>Validation…</Text>
+            </View>
+          ) : (
+            <Text style={styles.btnText}>Valider la réception</Text>
+          )}
+        </TouchableOpacity>
       </View>
     </KeyboardAvoidingView>
   );
@@ -275,20 +347,29 @@ function makeStyles(colors: ReturnType<typeof useTheme>['colors']) {
     headerTitle: { flex: 1, textAlign: 'center', fontSize: 16, fontWeight: '700' },
     headerSpacer: { minWidth: 60 },
 
-    subtitle:   { fontSize: 13, marginBottom: 4 },
+    subtitle: { fontSize: 13, marginBottom: 4 },
+    consigne: { fontSize: 12, lineHeight: 17 },
 
     card: { borderRadius: 14, borderWidth: StyleSheet.hairlineWidth, padding: 14, gap: 10 },
     produitNom: { fontSize: 15, fontWeight: '600' },
     reference:  { fontSize: 12 },
     fieldLabel: { fontSize: 12, fontWeight: '600' },
+    sens:       { fontSize: 13, fontWeight: '700' },
 
     inputWrap: { borderWidth: 1, borderRadius: 10, paddingHorizontal: 14, paddingVertical: 10 },
     input:     { fontSize: 16, fontWeight: '700', textAlign: 'left' },
 
-    motifInput: { borderWidth: 1, borderRadius: 10, padding: 10, minHeight: 60, textAlignVertical: 'top', fontSize: 13 },
+    excedent: { borderWidth: 1, borderStyle: 'dashed', borderRadius: 10, padding: 10, gap: 8 },
+    ligneExcedent: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+    quantiteExcedent: { borderWidth: 1, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 8, minWidth: 72, fontSize: 15, fontWeight: '700' },
+    retirer: { marginLeft: 'auto', paddingVertical: 8, paddingHorizontal: 4 },
+    commentaire: { borderWidth: 1, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 8, fontSize: 13 },
+    aide: { fontSize: 11, lineHeight: 15 },
+    lien: { fontSize: 13, fontWeight: '600', paddingVertical: 4 },
 
     footer: { padding: 16, borderTopWidth: StyleSheet.hairlineWidth },
     btn:    { borderRadius: 14, paddingVertical: 14, alignItems: 'center' },
+    btnContenu: { flexDirection: 'row', alignItems: 'center', gap: 8 },
     btnText: { color: '#fff', fontWeight: '700', fontSize: 15 },
   });
 }

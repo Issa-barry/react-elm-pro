@@ -2,9 +2,13 @@ jest.mock('@/features/auth/services/secure-storage.service', () => ({
   secureStorage: { getToken: jest.fn().mockResolvedValue('tok-test') },
 }));
 
-import { saisirReception, validerReception } from '../logistique-api.service';
+import {
+  CODE_APPLICATION_A_METTRE_A_JOUR,
+  saisirReception,
+  validerReception,
+} from '../logistique-api.service';
 
-const LIGNES = [{ id: 'l1', quantite_recue: 30, ecart_type: 'conforme' }];
+const LIGNES = [{ id: 'l1', quantite_recue: 30 }];
 const MESSAGE_DESTINATION_CHANGEE =
   "La destination de ce transfert a changé : la réception n'a pas été enregistrée. Actualisez la page.";
 
@@ -23,7 +27,7 @@ describe('réception d’un transfert — destination attendue (ADR 0077)', () =
     global.fetch = jest.fn();
   });
 
-  it('la saisie envoie la destination affichée avec les lignes', async () => {
+  it('la saisie envoie seulement les quantités et la destination affichée (ADR 0081)', async () => {
     (global.fetch as jest.Mock).mockResolvedValue(reponse(200, { data: { id: 't1' } }));
 
     const result = await saisirReception('t1', LIGNES, 'site-sonfonia');
@@ -77,5 +81,52 @@ describe('réception d’un transfert — destination attendue (ADR 0077)', () =
     const result = await saisirReception('t1', LIGNES, 'site-sonfonia');
 
     expect(result).toEqual({ ok: false, error: "Le type d'écart est invalide.", code: undefined });
+  });
+});
+
+describe('réception d’un transfert — motifs et excédent (ADR 0081, lot 6)', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    global.fetch = jest.fn();
+  });
+
+  it('la validation envoie les motifs de chaque écart et l’excédent avec la destination', async () => {
+    (global.fetch as jest.Mock).mockResolvedValue(reponse(200, { id: 't1' }));
+    const lignes = [
+      {
+        id: 'l1',
+        ecarts: [
+          { motif: 'casse', quantite: 3, commentaire: null },
+          { motif: 'autre', quantite: 2, commentaire: 'Comptés deux fois' },
+        ],
+        quantite_excedent: 4,
+        commentaire_excedent: 'Lot voisin',
+      },
+      { id: 'l2', ecarts: [] },
+    ];
+
+    const result = await validerReception('t1', 'site-sonfonia', lignes);
+
+    expect(result.ok).toBe(true);
+    expect(corpsEnvoye()).toEqual({ destination_attendue_id: 'site-sonfonia', lignes });
+  });
+
+  it('une application trop ancienne pour le contrôle strict remonte le code du serveur', async () => {
+    (global.fetch as jest.Mock).mockResolvedValue(
+      reponse(422, { message: 'Mettez à jour l’application.', code: CODE_APPLICATION_A_METTRE_A_JOUR })
+    );
+
+    const result = await validerReception('t1', 'site-sonfonia', []);
+
+    expect(result).toEqual({ ok: false, error: 'Mettez à jour l’application.', code: CODE_APPLICATION_A_METTRE_A_JOUR });
+  });
+
+  it('un refus de la répartition affiche le message du serveur, sans code', async () => {
+    const message = '« Bidon » : les motifs couvrent 4 sur un écart de -5.';
+    (global.fetch as jest.Mock).mockResolvedValue(reponse(422, { message }));
+
+    const result = await validerReception('t1', 'site-sonfonia', [{ id: 'l1', ecarts: [{ motif: 'casse', quantite: 4, commentaire: null }] }]);
+
+    expect(result).toEqual({ ok: false, error: message, code: undefined });
   });
 });
