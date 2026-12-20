@@ -47,7 +47,7 @@ const TRANSFERT = {
       manquant: [
         { value: 'casse', label: 'Casse', commentaire_obligatoire: false },
         { value: 'perte', label: 'Perte', commentaire_obligatoire: false },
-        { value: 'autre', label: 'Autre', commentaire_obligatoire: true },
+        { value: 'autre', label: 'Autre', commentaire_obligatoire: false },
       ],
     },
   },
@@ -83,41 +83,55 @@ describe('ReceptionScreen (ADR 0081, lot 6)', () => {
     expect(screen.getByLabelText('Motif Casse : Bidon')).toBeTruthy();
   });
 
-  it('envoie les quantités puis la validation avec la répartition et l’excédent', async () => {
+  it('envoie les quantités puis la validation avec un seul motif, l’excédent et le commentaire général', async () => {
     render(<ReceptionScreen />);
     fireEvent.changeText(screen.getByLabelText('Quantité reçue : Bidon'), '95');
     fireEvent.press(screen.getByLabelText('Motif Casse : Bidon'));
-    fireEvent.press(screen.getByText('+ Ajouter un motif'));
-    fireEvent.changeText(screen.getByLabelText('Quantité du motif 1 : Bidon'), '3');
-    fireEvent.changeText(screen.getByLabelText('Quantité du motif 2 : Bidon'), '2');
-    fireEvent.press(screen.getByLabelText('Motif Perte (2) : Bidon'));
+    // Choisir un autre motif remplace le premier : jamais deux motifs sur la ligne.
+    fireEvent.press(screen.getByLabelText('Motif Perte : Bidon'));
     fireEvent.press(screen.getByText('+ Déclarer un excédent'));
     fireEvent.changeText(screen.getByLabelText('Excédent : Bidon'), '4');
+    fireEvent.changeText(screen.getByLabelText("Commentaire de l'excédent : Bidon"), ' Lot voisin ');
+    fireEvent.changeText(screen.getByLabelText('Commentaire général de la réception'), ' Contrôlé avec le chauffeur ');
 
     fireEvent.press(screen.getByText('Valider la réception'));
     await act(async () => { confirmerAlerte(); });
 
     expect(saisirReception).toHaveBeenCalledWith('t1', [{ id: 'l1', quantite_recue: 95 }], 'site-dest');
-    expect(validerReception).toHaveBeenCalledWith('t1', 'site-dest', [{
-      id: 'l1',
-      ecarts: [
-        { motif: 'casse', quantite: 3, commentaire: null },
-        { motif: 'perte', quantite: 2, commentaire: null },
-      ],
-      quantite_excedent: 4,
-      commentaire_excedent: null,
-    }]);
+    expect(validerReception).toHaveBeenCalledWith(
+      't1',
+      'site-dest',
+      [{
+        id: 'l1',
+        ecarts: [{ motif: 'perte', quantite: 5 }],
+        quantite_excedent: 4,
+        commentaire_excedent: 'Lot voisin',
+      }],
+      { commentaire: 'Contrôlé avec le chauffeur' }
+    );
     expect(router.back).toHaveBeenCalled();
   });
 
-  it('un motif déjà choisi n’est plus proposé dans l’autre part', () => {
+  it('aucune répartition ni commentaire par motif (D8 et ECLOG-005 révisées)', () => {
     render(<ReceptionScreen />);
     fireEvent.changeText(screen.getByLabelText('Quantité reçue : Bidon'), '95');
-    fireEvent.press(screen.getByLabelText('Motif Casse : Bidon'));
-    fireEvent.press(screen.getByText('+ Ajouter un motif'));
+    fireEvent.press(screen.getByLabelText('Motif Autre : Bidon'));
 
-    expect(screen.queryByLabelText('Motif Casse (2) : Bidon')).toBeNull();
-    expect(screen.getByLabelText('Motif Perte (2) : Bidon')).toBeTruthy();
+    expect(screen.queryByText('+ Ajouter un motif')).toBeNull();
+    expect(screen.queryByLabelText(/Quantité du motif/)).toBeNull();
+    expect(screen.queryByLabelText(/Commentaire du motif/)).toBeNull();
+    expect(screen.getAllByTestId('motif-ecart')).toHaveLength(1);
+  });
+
+  it('« Autre » suffit, sans commentaire', async () => {
+    render(<ReceptionScreen />);
+    fireEvent.changeText(screen.getByLabelText('Quantité reçue : Bidon'), '95');
+    fireEvent.press(screen.getByLabelText('Motif Autre : Bidon'));
+
+    fireEvent.press(screen.getByText('Valider la réception'));
+    await act(async () => { confirmerAlerte(); });
+
+    expect(validerReception).toHaveBeenCalledWith('t1', 'site-dest', [{ id: 'l1', ecarts: [{ motif: 'autre', quantite: 5 }] }], {});
   });
 
   it('un écart sans motif n’est pas envoyé', () => {
@@ -137,7 +151,7 @@ describe('ReceptionScreen (ADR 0081, lot 6)', () => {
     fireEvent.press(screen.getByText('Valider la réception'));
     await act(async () => { confirmerAlerte(); });
 
-    expect(validerReception).toHaveBeenCalledWith('t1', 'site-dest', [{ id: 'l1', ecarts: [] }]);
+    expect(validerReception).toHaveBeenCalledWith('t1', 'site-dest', [{ id: 'l1', ecarts: [] }], {});
   });
 
   it('un double appui n’envoie la réception qu’une fois', async () => {

@@ -15,19 +15,18 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useTheme } from '@/shared/contexts/ThemeContext';
-import { RepartitionEcart } from '../components/RepartitionEcart';
+import { MotifEcart } from '../components/MotifEcart';
 import { useTransfertDetail } from '../hooks/useTransfertDetail';
 import {
+  commentaireEnvoye,
   ecartDe,
   ecartsEnvoyes,
   erreursLigne,
   excedentEnvoye,
   libelleSens,
   optionsPour,
-  partVide,
   sensDe,
   type ExcedentSaisi,
-  type PartSaisie,
 } from '../lib/ecarts';
 import {
   CODES_RECEPTION_A_RELIRE,
@@ -40,7 +39,8 @@ const ETAPE = 'reception_transfert';
 
 interface LigneState {
   quantite_recue: string;
-  parts: PartSaisie[];
+  /** Seul motif de l'écart (D8 révisée) ; null tant qu'aucun n'est choisi. */
+  motif: string | null;
   excedent: ExcedentSaisi | null;
 }
 
@@ -54,9 +54,11 @@ function article(ligne: TransfertLigne): string {
 }
 
 /**
- * Réception d'un transfert (ADR 0081, lot 6) : la quantité reçue en bon état, puis les motifs de
- * l'écart proposés par le serveur et, à part, la marchandise en trop (excédent). Les quantités sont
- * enregistrées puis la réception est validée avec ses motifs, en une seule action.
+ * Réception d'un transfert (ADR 0081) : la quantité reçue en bon état, un seul motif d'écart choisi
+ * parmi ceux du serveur (D8 révisée le 20/12/2026), sans commentaire par ligne, et, à part, la
+ * marchandise en trop (excédent, avec son propre commentaire). Un commentaire général facultatif,
+ * après les lignes, est enregistré dans la trace de la réception. Les quantités sont enregistrées
+ * puis la réception est validée avec ses motifs, en une seule action.
  */
 export default function ReceptionScreen() {
   const insets = useSafeAreaInsets();
@@ -64,6 +66,7 @@ export default function ReceptionScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const { transfert, loading, error, load } = useTransfertDetail(id ?? '');
   const [lignesState, setLignesState] = useState<Record<string, LigneState>>({});
+  const [commentaire, setCommentaire] = useState('');
   const [envoi, setEnvoi] = useState(false);
   const enCours = useRef(false);
 
@@ -73,7 +76,7 @@ export default function ReceptionScreen() {
     if (transfert) {
       const init: Record<string, LigneState> = {};
       transfert.lignes.forEach(l => {
-        init[l.id] = { quantite_recue: '', parts: [partVide()], excedent: null };
+        init[l.id] = { quantite_recue: '', motif: null, excedent: null };
       });
       setLignesState(init);
     }
@@ -86,13 +89,13 @@ export default function ReceptionScreen() {
       const actuel = prev[ligne.id];
       const avant = ecartDe(actuel.quantite_recue, reference(ligne));
       const apres = ecartDe(valeur, reference(ligne));
-      // Le sens change : les motifs proposés aussi, la saisie des motifs repart d'une seule part.
+      // Le sens change : les motifs proposés aussi, le motif choisi est retiré.
       const memeSens = avant !== null && apres !== null && sensDe(avant) === sensDe(apres);
-      return { ...prev, [ligne.id]: { ...actuel, quantite_recue: valeur, parts: memeSens ? actuel.parts : [partVide()] } };
+      return { ...prev, [ligne.id]: { ...actuel, quantite_recue: valeur, motif: memeSens ? actuel.motif : null } };
     });
   }, [reference]);
 
-  const modifier = useCallback((idLigne: string, champ: 'parts' | 'excedent', valeur: unknown) => {
+  const modifier = useCallback((idLigne: string, champ: 'motif' | 'excedent', valeur: unknown) => {
     setLignesState(prev => ({ ...prev, [idLigne]: { ...prev[idLigne], [champ]: valeur } }));
   }, []);
 
@@ -112,14 +115,16 @@ export default function ReceptionScreen() {
       const etat = lignesState[l.id];
       return {
         id: l.id,
-        ecarts: ecartsEnvoyes(ecartDe(etat.quantite_recue, reference(l)), etat.parts),
+        ecarts: ecartsEnvoyes(ecartDe(etat.quantite_recue, reference(l)), etat.motif),
         ...excedentEnvoye(etat.excedent),
       };
     });
 
     // Destination affichée : refus serveur si le transfert a été redirigé entre-temps (ADR 0077).
     const saisie = await saisirReception(id ?? '', quantites, destinationAttendueId);
-    const result = saisie.ok ? await validerReception(id ?? '', destinationAttendueId, lignes) : saisie;
+    const result = saisie.ok
+      ? await validerReception(id ?? '', destinationAttendueId, lignes, commentaireEnvoye(commentaire))
+      : saisie;
 
     enCours.current = false;
     setEnvoi(false);
@@ -130,7 +135,7 @@ export default function ReceptionScreen() {
     Alert.alert('Réception non validée', result.error);
     // Transfert redirigé entre-temps : la réception est à saisir sur le transfert tel qu'il est.
     if (result.code && CODES_RECEPTION_A_RELIRE.includes(result.code)) load();
-  }, [transfert, lignesState, id, load, reference]);
+  }, [transfert, lignesState, commentaire, id, load, reference]);
 
   const handleValider = useCallback(() => {
     if (!transfert || enCours.current) return;
@@ -140,7 +145,7 @@ export default function ReceptionScreen() {
         saisie: etat.quantite_recue,
         reference: reference(l),
         plafond: l.ecarts?.reception.plafond,
-        parts: etat.parts,
+        motif: etat.motif,
         options: optionsPour(transfert.motifs_ecart, ETAPE, ecartDe(etat.quantite_recue, reference(l))),
         excedent: etat.excedent,
       });
@@ -203,7 +208,8 @@ export default function ReceptionScreen() {
         </Text>
         <Text style={[styles.consigne, { color: colors.textMuted }]}>
           Saisissez la quantité reçue en bon état (la marchandise cassée n&apos;est pas comptée), puis le motif
-          de tout écart. La marchandise en trop dans le véhicule se déclare à part, comme excédent.
+          de tout écart (un seul motif par ligne). La marchandise en trop dans le véhicule se déclare à part,
+          comme excédent.
         </Text>
 
         {transfert.lignes.map((ligne: TransfertLigne) => {
@@ -247,12 +253,11 @@ export default function ReceptionScreen() {
 
               {ecart !== null && ecart !== 0 && (
                 options.length > 0 ? (
-                  <RepartitionEcart
+                  <MotifEcart
                     article={article(ligne)}
-                    ecart={ecart}
                     options={options}
-                    parts={ls.parts}
-                    onChange={parts => modifier(ligne.id, 'parts', parts)}
+                    motif={ls.motif}
+                    onChange={motif => modifier(ligne.id, 'motif', motif)}
                     disabled={envoi}
                   />
                 ) : (
@@ -310,6 +315,23 @@ export default function ReceptionScreen() {
             </View>
           );
         })}
+
+        <View style={[styles.commentaireBloc, { borderTopColor: colors.border }]}>
+          <Text style={[styles.commentaireLabel, { color: colors.text }]}>
+            Commentaire général <Text style={{ color: colors.textMuted, fontWeight: '400' }}>(facultatif)</Text>
+          </Text>
+          <TextInput
+            accessibilityLabel="Commentaire général de la réception"
+            style={[styles.commentaireGeneral, { borderColor: colors.border, color: colors.text, backgroundColor: colors.surface }]}
+            value={commentaire}
+            onChangeText={setCommentaire}
+            placeholder="Remarque sur l'ensemble de la réception…"
+            placeholderTextColor={colors.textMuted}
+            maxLength={500}
+            multiline
+            editable={!envoi}
+          />
+        </View>
       </ScrollView>
 
       <View style={[styles.footer, { borderTopColor: colors.border, paddingBottom: insets.bottom + 12 }]}>
@@ -366,6 +388,18 @@ function makeStyles(colors: ReturnType<typeof useTheme>['colors']) {
     commentaire: { borderWidth: 1, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 8, fontSize: 13 },
     aide: { fontSize: 11, lineHeight: 15 },
     lien: { fontSize: 13, fontWeight: '600', paddingVertical: 4 },
+
+    commentaireBloc: { gap: 6, paddingTop: 12, borderTopWidth: StyleSheet.hairlineWidth },
+    commentaireLabel: { fontSize: 13, fontWeight: '600' },
+    commentaireGeneral: {
+      borderWidth: 1,
+      borderRadius: 10,
+      paddingHorizontal: 12,
+      paddingVertical: 10,
+      minHeight: 64,
+      fontSize: 14,
+      textAlignVertical: 'top',
+    },
 
     footer: { padding: 16, borderTopWidth: StyleSheet.hairlineWidth },
     btn:    { borderRadius: 14, paddingVertical: 14, alignItems: 'center' },

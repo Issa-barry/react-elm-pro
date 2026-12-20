@@ -95,10 +95,7 @@ describe('réception d’un transfert — motifs et excédent (ADR 0081, lot 6)'
     const lignes = [
       {
         id: 'l1',
-        ecarts: [
-          { motif: 'casse', quantite: 3, commentaire: null },
-          { motif: 'autre', quantite: 2, commentaire: 'Comptés deux fois' },
-        ],
+        ecarts: [{ motif: 'casse', quantite: 5 }],
         quantite_excedent: 4,
         commentaire_excedent: 'Lot voisin',
       },
@@ -109,6 +106,15 @@ describe('réception d’un transfert — motifs et excédent (ADR 0081, lot 6)'
 
     expect(result.ok).toBe(true);
     expect(corpsEnvoye()).toEqual({ destination_attendue_id: 'site-sonfonia', lignes });
+  });
+
+  it('envoie le commentaire général à côté des lignes', async () => {
+    (global.fetch as jest.Mock).mockResolvedValue(reponse(200, { data: {} }));
+    const lignes = [{ id: 'l1', ecarts: [] }];
+
+    await validerReception('t1', 'site-sonfonia', lignes, { commentaire: 'Contrôlé avec le chauffeur' });
+
+    expect(corpsEnvoye()).toEqual({ destination_attendue_id: 'site-sonfonia', lignes, commentaire: 'Contrôlé avec le chauffeur' });
   });
 
   it('une application trop ancienne pour le contrôle strict remonte le code du serveur', async () => {
@@ -125,7 +131,7 @@ describe('réception d’un transfert — motifs et excédent (ADR 0081, lot 6)'
     const message = '« Bidon » : les motifs couvrent 4 sur un écart de -5.';
     (global.fetch as jest.Mock).mockResolvedValue(reponse(422, { message }));
 
-    const result = await validerReception('t1', 'site-sonfonia', [{ id: 'l1', ecarts: [{ motif: 'casse', quantite: 4, commentaire: null }] }]);
+    const result = await validerReception('t1', 'site-sonfonia', [{ id: 'l1', ecarts: [{ motif: 'casse', quantite: 4 }] }]);
 
     expect(result).toEqual({ ok: false, error: message, code: undefined });
   });

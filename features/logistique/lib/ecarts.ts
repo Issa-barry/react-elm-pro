@@ -1,17 +1,12 @@
 import type { MotifEcartOption, MotifsEcart, SensEcart } from '../types/logistique.types';
 
 /**
- * Saisie des écarts d'un transfert (ADR 0081, lot 6). Le serveur fournit les motifs proposés, la
- * quantité de référence et le plafond ; l'application calcule seulement l'écart affiché et prépare
- * l'envoi. Le serveur revérifie tout à la validation : les contrôles d'ici évitent un aller-retour.
+ * Saisie des écarts d'un transfert (ADR 0081). Le serveur fournit les motifs proposés, la quantité
+ * de référence et le plafond ; l'application calcule seulement l'écart affiché et prépare l'envoi.
+ * Un seul motif par ligne, qui couvre tout l'écart (D8 révisée le 20/12/2026) ; aucun commentaire
+ * par motif, « Autre » compris (ECLOG-005 révisée) : un commentaire général facultatif accompagne
+ * la validation. Le serveur revérifie tout : les contrôles d'ici évitent un aller-retour.
  */
-
-/** Une part de l'écart : un motif et sa quantité (la seule part couvre tout l'écart). */
-export interface PartSaisie {
-  motif: string | null;
-  quantite: string;
-  commentaire: string;
-}
 
 /** Marchandise en trop déclarée à la réception d'un transfert, hors stock (ECLOG-010). */
 export interface ExcedentSaisi {
@@ -19,14 +14,10 @@ export interface ExcedentSaisi {
   commentaire: string;
 }
 
+/** Motif envoyé pour une ligne en écart : toujours un seul, sur toute la quantité. */
 export interface EcartEnvoye {
   motif: string;
   quantite: number;
-  commentaire: string | null;
-}
-
-export function partVide(): PartSaisie {
-  return { motif: null, quantite: '', commentaire: '' };
 }
 
 export function entier(valeur: string): number | null {
@@ -58,24 +49,21 @@ export function optionsPour(
   return motifs?.[etape]?.[ecart > 0 ? 'surplus' : 'manquant'] ?? [];
 }
 
-function commentaire(texte: string): string | null {
+function texteOuNull(texte: string): string | null {
   const propre = texte.trim();
   return propre === '' ? null : propre;
 }
 
-/** Parts envoyées avec la validation : une seule part couvre tout l'écart. */
-export function ecartsEnvoyes(ecart: number | null, parts: PartSaisie[]): EcartEnvoye[] {
-  if (ecart === null || ecart === 0) return [];
-  if (parts.length === 1) {
-    return [{ motif: parts[0].motif ?? '', quantite: Math.abs(ecart), commentaire: commentaire(parts[0].commentaire) }];
-  }
-  return parts.map(p => ({ motif: p.motif ?? '', quantite: entier(p.quantite) ?? 0, commentaire: commentaire(p.commentaire) }));
+/** Motif envoyé avec la validation : le seul motif choisi couvre tout l'écart. */
+export function ecartsEnvoyes(ecart: number | null, motif: string | null): EcartEnvoye[] {
+  if (ecart === null || ecart === 0 || !motif) return [];
+  return [{ motif, quantite: Math.abs(ecart) }];
 }
 
-/** Quantité restant à répartir entre les motifs (négative si les motifs dépassent l'écart). */
-export function resteARepartir(ecart: number, parts: PartSaisie[]): number {
-  if (parts.length <= 1) return 0;
-  return Math.abs(ecart) - parts.reduce((total, p) => total + (entier(p.quantite) ?? 0), 0);
+/** Commentaire général de l'opération : envoyé seulement s'il est renseigné. */
+export function commentaireEnvoye(commentaire: string): { commentaire?: string } {
+  const texte = texteOuNull(commentaire);
+  return texte === null ? {} : { commentaire: texte };
 }
 
 export function excedentEnvoye(excedent: ExcedentSaisi | null): {
@@ -84,7 +72,7 @@ export function excedentEnvoye(excedent: ExcedentSaisi | null): {
 } {
   const quantite = excedent ? entier(excedent.quantite) : null;
   if (!excedent || quantite === null || quantite <= 0) return {};
-  return { quantite_excedent: quantite, commentaire_excedent: commentaire(excedent.commentaire) };
+  return { quantite_excedent: quantite, commentaire_excedent: texteOuNull(excedent.commentaire) };
 }
 
 function signe(ecart: number): string {
@@ -98,7 +86,7 @@ export function erreursLigne(
     saisie: string;
     reference: number | null | undefined;
     plafond?: number | null;
-    parts: PartSaisie[];
+    motif: string | null;
     options: MotifEcartOption[];
     excedent?: ExcedentSaisi | null;
   }
@@ -116,21 +104,8 @@ export function erreursLigne(
   if (ecart !== null && ecart !== 0) {
     if (ligne.options.length === 0) {
       erreurs.push(`« ${article} » : les motifs ne sont pas disponibles, rouvrez le transfert.`);
-    } else if (ligne.parts.some(p => !p.motif)) {
+    } else if (!ligne.motif || !ligne.options.some(o => o.value === ligne.motif)) {
       erreurs.push(`« ${article} » : choisissez le motif de l'écart (${signe(ecart)}).`);
-    } else if (ligne.parts.length > 1) {
-      if (ligne.parts.some(p => (entier(p.quantite) ?? 0) < 1)) {
-        erreurs.push(`« ${article} » : indiquez la quantité de chaque motif (au moins 1).`);
-      } else if (resteARepartir(ecart, ligne.parts) !== 0) {
-        const couvert = Math.abs(ecart) - resteARepartir(ecart, ligne.parts);
-        erreurs.push(`« ${article} » : les motifs couvrent ${couvert} sur un écart de ${signe(ecart)}.`);
-      }
-    }
-    for (const part of ligne.parts) {
-      const option = ligne.options.find(o => o.value === part.motif);
-      if (option?.commentaire_obligatoire && commentaire(part.commentaire) === null) {
-        erreurs.push(`« ${article} » : le motif « ${option.label} » demande un commentaire.`);
-      }
     }
   }
 

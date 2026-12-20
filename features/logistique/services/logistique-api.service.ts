@@ -109,11 +109,15 @@ export async function saisirReception(
   }
 }
 
-/** Valide la réception avec les motifs de chaque écart et l'excédent déclaré (ADR 0081, lot 6). */
+/**
+ * Valide la réception avec le motif de chaque écart (un seul par ligne), l'excédent déclaré et le
+ * commentaire général facultatif, enregistré dans la trace de la réception (ADR 0081).
+ */
 export async function validerReception(
   id: string,
   destinationAttendueId: string,
-  lignes?: LigneValidationReception[]
+  lignes?: LigneValidationReception[],
+  enPlus: { commentaire?: string } = {}
 ): Promise<ApiResult<Transfert>> {
   try {
     const res = await fetch(
@@ -124,6 +128,7 @@ export async function validerReception(
         body: JSON.stringify({
           destination_attendue_id: destinationAttendueId,
           ...(lignes ? { lignes } : {}),
+          ...enPlus,
         }),
       }
     );
